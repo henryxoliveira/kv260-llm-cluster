@@ -27,6 +27,7 @@ hw/vivado/
 
 # ---- Simulation output ----
 hw/tb/obj_dir/
+hw/tb/vectors/
 hw/tb/sim_build/
 *.vcd
 *.fst
