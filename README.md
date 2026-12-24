@@ -1,207 +1,135 @@
 # kv260-llm-cluster
 
-Distributed LLM inference on a cluster of AMD Kria KV260 FPGA boards, built from scratch: my own matrix-multiply engine in SystemVerilog, a C runtime on the ARM cores, and Ethernet between the boards.
+LLM inference on a cluster of four AMD Kria KV260 FPGA boards, built from scratch: my own matrix-vector engine in SystemVerilog, a C runtime on the ARM cores, and gigabit Ethernet between the boards.
 
-> **Status:** Early. Nothing runs yet. Phase 0 (board bring-up) is in progress. Everything below is a plan unless it says otherwise.
-
----
+**Status, December 2026:** the engine passes simulation and meets timing at 200 MHz in Vivado. It hasn't run on a board yet, and nothing generates text yet.
 
 ## Why
 
-I've wanted to do a Verilog/FPGA project for a while and never had a good enough excuse. I finally picked up a KV260, and I'm using it to learn hardware design by building something I care about instead of doing tutorials in a vacuum.
+A laptop CPU will beat this cluster. I knew that going in. I'm a CS student who wanted to learn hardware design by building something I care about, and to see for myself why LLM inference looks the way it does.
 
-I'm a CS student heading toward AI and infrastructure product work. I'd like to understand how inference actually works, from the DSP slices up, and not just from the blog-post level.
-
-## The point (it's not speed)
-
-A laptop CPU will beat this cluster. I know that going in.
-
-What I actually want to understand is why LLM inference looks the way it does. At batch size 1, generating each token means streaming every weight in the model through the compute units once. That makes decode **memory-bandwidth bound**, not compute bound:
+At batch size 1, generating a token means streaming every weight in the model through the compute units once. That makes decode a memory bandwidth problem:
 
 ```
-tokens/sec  ≲  memory bandwidth  ÷  bytes of weights read per token
+tokens/sec  ≲  memory bandwidth ÷ bytes of weights read per token
 ```
 
-So the questions I'm building toward are:
+The questions I'm building toward: how close can a custom datapath get to that ceiling, what eats the gap, and what do pipeline and tensor parallelism cost over cheap Ethernet?
 
-- **How close can a custom datapath get to that ceiling?** And what eats the gap: DMA overhead, AXI inefficiency, CPU-side work, my own bad RTL?
-- **Hardware/software co-design.** What belongs in the fabric vs. on the CPU, and why?
-- **Quantization.** fp32 → int8 → int4: what do you gain in speed and memory, and what do you lose in quality?
-- **Distributed inference.** What do pipeline and tensor parallelism actually cost over cheap gigabit Ethernet? Part of the goal is to feel firsthand why NVLink, HBM, and purpose-built chips (Groq, Cerebras, Etched) exist.
-- **FPGA design itself.** RTL, testbenches, AXI, DMA, timing closure, and the Vivado/Vitis toolchain. I'm a beginner here, and that's the honest starting point.
+## What works today
 
-## Hardware
+[`hw/rtl/matvec_int8.sv`](hw/rtl/matvec_int8.sv) computes the inner loop of llama2.c's quantized matmul. It takes 16 int8 weights per clock, multiplies them against activations held in block RAM, and emits one int32 per quantization group. The ARM applies the float scales afterward in the same order as `runq.c`, so the fabric stays integer-only and can be checked bit for bit.
 
-| | Single KV260 | 4-board cluster |
+- 10-stage pipeline with no internal stalls. Flow control is a credit counter at the input.
+- Matrix shape and group size are runtime settings. One build handles stories15M (group size 32) and stories110M (64).
+- One multiplier per DSP48E2, with the pipeline registers inside the slice.
+
+| What | Result | Tool |
 |---|---|---|
-| SoC | Zynq UltraScale+ MPSoC (K26 SOM) | 4× |
-| CPU | Quad-core Arm Cortex-A53, Ubuntu 24.04 LTS | 16 cores |
-| Logic cells | ~256K | ~1M |
-| DSP slices | 1,248 | 4,992 |
-| Block RAM | 144 × 36 Kb ≈ 5.1 Mb | ≈ 20.4 Mb |
-| UltraRAM | 64 × 288 Kb ≈ 18 Mb | ≈ 72 Mb |
-| Distributed (LUT) RAM | ≈ 3.5 Mb | ≈ 14 Mb |
-| DRAM | 4 GB DDR4, 64-bit, 2400 MT/s | 16 GB |
-| DRAM bandwidth (theoretical peak) | ~19.2 GB/s | ~76.8 GB/s aggregate |
-| Network | Gigabit Ethernet | Unmanaged gigabit switch |
+| Bit-exact against NumPy | 59,999 outputs at 16 lanes, 101,024 at 8 lanes, 0 mismatches | Verilator 5.054 |
+| Throughput, no backpressure | a beat accepted every clock; 576 beats in 586 cycles on a stories15M-shaped matrix | Verilator 5.054 |
+| Planted bugs caught | 4 of 4 | Verilator 5.054 |
+| Resources | 16 DSP48E2, 2 RAMB36, 371 LUTs, 362 flip-flops | Vivado 2025.2 |
+| Timing at 200 MHz | met, +2.317 ns worst slack | Vivado 2025.2 |
 
-The three on-chip memories add up to AMD's quoted ~26.6 Mb. UltraRAM matters most for this design: it's where the large activation buffers will go.
+These are simulation and standalone (out-of-context) synthesis numbers for the K26 part. There are no board measurements yet.
 
-19.2 GB/s is a theoretical peak (2400 MT/s × 8 bytes). The CPU and the fabric share it, so the fabric will see noticeably less. Measuring the real DMA throughput is part of Phase 0, and that measured number becomes the practical ceiling for the results table.
+The tests cover real model shapes, worst-case values, 48 random shapes, mid-job resets, and random stalls on both ports. Design notes are in [`docs/architecture.md`](docs/architecture.md). [`docs/journal/`](docs/journal/) is a step-by-step log, including the Vivado run that came back with zero DSPs.
 
-## Architecture (planned)
+## Next
 
-### Single node
-
-The ARM cores (the "PS," or processing system) run the inference runtime in C. The FPGA fabric (the "PL," or programmable logic) runs a matrix-vector engine. Matvec is the dominant op at batch size 1. The engine streams weights straight from DDR, dequantizes them on the fly, and multiplies them against activations held in on-chip BRAM/URAM.
-
-```
-┌───────────────────────────── KV260 ─────────────────────────────┐
-│                                                                 │
-│  PS: 4× Cortex-A53 (Ubuntu)            PL: FPGA fabric          │
-│  ┌──────────────────────────┐          ┌──────────────────────┐ │
-│  │ C runtime (from llama2.c)│  AXI-Lite│  Matvec engine       │ │
-│  │  - tokenizer             │ ───────► │   control regs       │ │
-│  │  - attention, softmax    │  (ctrl)  │                      │ │
-│  │  - sampling              │          │  ┌────────────────┐  │ │
-│  │  - networking (sockets)  │          │  │ activations    │  │ │
-│  └────────────┬─────────────┘          │  │ BRAM / URAM    │  │ │
-│               │                        │  └───────┬────────┘  │ │
-│               │                        │          ▼           │ │
-│               │                        │  dequant → DSP MAC   │ │
-│               │                        │          array       │ │
-│               │                        └──────────▲───────────┘ │
-│               │                                   │ AXI (DMA)   │
-│               ▼                                   │ weight      │
-│  ┌──────────────────────────────────────────────────────────┐   │
-│  │ DDR4 4 GB: weights (pre-tiled for the engine), KV cache  │   │
-│  └──────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-### Multi-node: pipeline vs. tensor parallelism
-
-**Pipeline parallelism:** split the model by layers. Each board owns a contiguous chunk and passes the activation vector to the next board. Traffic is small (one hidden-state vector per hop), but at batch 1 only one board is working at any moment.
-
-```
-token ─► [Board 0: layers  0–5 ] ─► [Board 1: layers  6–11] ─►
-         [Board 2: layers 12–17] ─► [Board 3: layers 18–21] ─► logits
-                    (one board active at a time)
-```
-
-The uneven split is deliberate. The last board also holds the output layer, which turns the final hidden state into word probabilities. For TinyLlama that's 32,000 × 2048 ≈ 65M parameters, all read on every token. That's about 1.5 transformer layers' worth (≈44M parameters each), so 4 layers plus the output layer comes to roughly 5.5 layer-equivalents of memory reads, close to the 6 on every other board. The first board's embedding table is nearly free, because each token reads only one row of it.
-
-**Tensor parallelism:** split every layer's weight matrices across all four boards. Every board works on every layer at once, so aggregate bandwidth is used in parallel. The catch is that the boards have to sync (all-reduce / all-gather) several times per layer.
-
-```
-            ┌─► [Board 0: ¼ of W] ─┐
-x (layer) ──┼─► [Board 1: ¼ of W] ─┼─► all-reduce over Ethernet ─► next layer
-            ├─► [Board 2: ¼ of W] ─┤
-            └─► [Board 3: ¼ of W] ─┘
-            (all boards active, sync every layer)
-```
-
-At batch 1 those syncs move tiny amounts of data, so I expect **network latency, not bandwidth,** to be what matters. Measuring that is one of the core goals.
+1. Wrap the engine in AXI-Stream and AXI-Lite, feed it from AXI DMA, and build a bitstream for the KV260.
+2. Measure real PL↔DDR DMA throughput on the board. That number becomes the ceiling everything else is judged against.
+3. Port the llama2.c runtime to the A53 cores for a CPU baseline.
+4. Run stories15M through the engine on one board.
 
 ## Roadmap
 
-| Status | Phase | Goal | Model | Boards |
-|---|---|---|---|---|
-| ⬜ | 0 | Board bring-up: Ubuntu on Kria, Vivado/Vitis, blinky, AXI DMA loopback, measure real DMA throughput | — | 1 |
-| ⬜ | 1 | Pure-C inference on the A53s (CPU baseline) | stories15M → 110M | 1 |
-| ⬜ | 2 | Matvec engine in the PL, offload matmuls, int8 weights | stories110M | 1 |
-| ⬜ | 3 | Pipeline parallelism over Ethernet | stories110M → TinyLlama | 2 → 4 |
-| ⬜ | 4 | Tensor parallelism, latency-optimized collectives | TinyLlama 1.1B | 4 |
-| ⬜ | 5 | Stretch: int4, speculative decoding, FPGA-side networking | TinyLlama 1.1B | 4 |
+| Phase | Goal | Status |
+|---|---|---|
+| 0 | Board bring-up, AXI DMA loopback, measured DMA throughput | in progress |
+| 1 | Pure-C inference on the A53s as a CPU baseline (stories15M, then 110M) | not started |
+| 2 | Matvec engine in the fabric with int8 weights (stories110M) | engine done in simulation; board run pending |
+| 3 | Pipeline parallelism over Ethernet, 2 then 4 boards | not started |
+| 4 | Tensor parallelism on 4 boards (TinyLlama 1.1B) | not started |
+| 5 | Stretch: int4, speculative decoding, networking in the fabric | not started |
 
-Phase 0 is next. Each phase ends with a git tag (`v0.1-phase1`, …), an entry in [`bench/results.md`](bench/results.md), and a devlog post in [`docs/devlog/`](docs/devlog/).
+Each phase ends with a git tag and measured numbers in [`bench/results.md`](bench/results.md), following the method in [`bench/README.md`](bench/README.md): fixed prompt and seed, 256 tokens, median of 5 runs, prefill and decode reported separately.
 
-## Models
+## How it fits together
 
-| Model | Params | Source | License |
-|---|---|---|---|
-| stories15M | 15M | [karpathy/llama2.c](https://github.com/karpathy/llama2.c) | Weights MIT ([karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas)); trained on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) (CDLA-Sharing-1.0) |
-| stories110M | 110M | [karpathy/llama2.c](https://github.com/karpathy/llama2.c) | Weights MIT ([karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas)); trained on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) (CDLA-Sharing-1.0) |
-| TinyLlama-1.1B | 1.1B | [TinyLlama](https://github.com/jzhang38/TinyLlama) | Apache-2.0 |
+Planned single-board design. Only the engine in the middle exists so far.
 
-The runtime starts from llama2.c. **Model weights are not committed to this repo.** A download script will fetch them (planned: `scripts/download_models.sh`).
+```
+DDR4 ──AXI DMA──► int8 weights ──► 16 × DSP multiply ──► adder tree ──► accumulator ──► int32 per group ──► ARM
+                                          ▲
+                              activations in block RAM
+```
 
-## Back-of-envelope ceilings
+- The fabric does matvec and nothing else, because that's where almost all the bytes are at batch 1. Attention, softmax, the tokenizer and sampling stay on the ARM cores.
+- Weights stream from DDR and are never stored on chip. Activations are small and reused by every row, so they live in block RAM.
+- Networking stays on the ARM side with plain sockets. Ethernet in the fabric would cost months before I learned anything about inference.
+- Pipeline parallelism splits the model by layers across boards. A bigger model fits, but at batch 1 only one board works at a time.
+- Tensor parallelism splits every weight matrix across all boards so they stream at once. The cost is a sync over Ethernet on every layer. The payloads are tiny, so I expect latency per message to matter more than bandwidth, and measuring that is one of the main goals.
 
-> ⚠️ **These are theoretical upper bounds, not results.** They take bandwidth only: theoretical DDR bandwidth ÷ weight size. Real numbers will be lower, maybe a lot lower. Finding out how much lower, and why, is the point.
+## Hardware
 
-| Setup | Weights | Theoretical ceiling |
+| | Per board | Cluster of 4 |
+|---|---|---|
+| SoC | Zynq UltraScale+ MPSoC (K26 SOM), quad Cortex-A53, Ubuntu 24.04 | 16 cores |
+| Fabric | 117K LUTs, 1,248 DSP slices, 144 block RAMs, 64 UltraRAMs | 4× |
+| DRAM | 4 GB DDR4-2400, ~19.2 GB/s theoretical peak | 16 GB, ~76.8 GB/s |
+| Network | Gigabit Ethernet | unmanaged gigabit switch |
+
+## Theoretical ceilings
+
+Upper bounds from theoretical DDR bandwidth ÷ weight size. These are not results, and real numbers will be lower. The fabric shares DDR with the CPU, so the measured DMA throughput from phase 0 will replace the 19.2 GB/s used here.
+
+| Setup | Weights | Ceiling |
 |---|---|---|
 | 1 board, stories110M fp32 | ~440 MB | ~44 tok/s |
 | 1 board, stories110M int8 | ~110 MB | ~175 tok/s |
-| 4 boards pipeline, TinyLlama int8 | ~1.1 GB | ~17 tok/s (one board active at a time at batch 1) |
-| 4 boards tensor-parallel, TinyLlama int8 | ~1.1 GB | ~70 tok/s, *before* network overhead |
+| 4 boards pipeline, TinyLlama int8 | ~1.1 GB | ~17 tok/s |
+| 4 boards tensor-parallel, TinyLlama int8 | ~1.1 GB | ~70 tok/s before network overhead |
 
-## Results
+## Run the tests
 
-Nothing measured yet.
+Needs Verilator 5.0 or newer and Python 3 with NumPy.
 
-| Phase | Setup | Model | Precision | Prefill tok/s | Decode tok/s | % of ceiling |
-|---|---|---|---|---|---|---|
-| 1 | 1 board, CPU only | stories110M | fp32 | TBD | TBD | TBD |
-| 2 | 1 board, PL matvec | stories110M | int8 | TBD | TBD | TBD |
-| 3 | 4 boards, pipeline | TinyLlama 1.1B | int8 | TBD | TBD | TBD |
-| 4 | 4 boards, tensor-parallel | TinyLlama 1.1B | int8 | TBD | TBD | TBD |
-
-"% of ceiling" will be measured against the DMA throughput from Phase 0, not just the theoretical 19.2 GB/s.
-
-**Methodology:** fixed prompt and seed, 256 generated tokens, median of 5 runs, with decode and prefill reported separately. Full details will live in [`bench/README.md`](bench/README.md).
-
-## Repo layout (planned)
-
-None of this exists yet. It'll fill in phase by phase.
-
-```
-docs/
-  architecture.md       design notes
-  setup-kv260.md        board bring-up guide
-  devlog/               one post per phase
-hw/
-  rtl/                  SystemVerilog source
-  tb/                   testbenches (Verilator / cocotb)
-  constraints/          XDC constraints
-  scripts/              Vivado TCL to regenerate the project
-runtime/
-  src/                  C inference runtime
-  net/                  socket-based inter-board comms
-  Makefile
-scripts/
-  download_models.sh
-  export_quantized.py
-bench/
-  README.md             benchmark methodology
-  run_bench.sh
-  results.md
+```bash
+cd hw/tb
+make          # generate vectors, build, run the full regression
+make lint     # RTL with all warnings as errors
+make trace    # waveform for one case
 ```
 
-## Getting started
+With Vivado installed, from the repo root:
 
-Coming soon. Once Phase 0 is done, [`docs/setup-kv260.md`](docs/setup-kv260.md) will walk through flashing Ubuntu 24.04 LTS, installing the toolchain, and building the first bitstream. Right now it's just a placeholder.
+```bash
+vivado -mode batch -source hw/scripts/synth_ooc.tcl -tclargs 5.000
+```
 
-## Design decisions
+## Layout
 
-- **Networking on the ARM side, with plain Linux sockets.** Doing Ethernet in the fabric would cost months before I learned anything about inference. I may revisit this in Phase 5 if collective latency turns out to dominate.
-- **The fabric does matvec, and only matvec at first.** It's where almost all the bytes and FLOPs are at batch 1. Attention, softmax, the tokenizer, and sampling stay on the CPU until there's a measured reason to move them.
-- **Stream weights, keep activations on chip.** Weights are far too big for on-chip RAM, so they stream from DDR. The activation vector is small, so it lives in BRAM/URAM and gets reused across every row.
-- **Dequantize on the fly.** Store int8 (later int4) in DDR to cut the bytes moved, and expand to the MAC's working precision inside the engine.
-- **Pre-tile weights in DDR.** Lay weights out offline to match the engine's access pattern, so DMA does long sequential bursts instead of scattered reads.
+```
+hw/rtl/       SystemVerilog: matvec_int8, sdp_ram
+hw/tb/        testbenches, NumPy golden model, Makefile
+hw/scripts/   Vivado TCL
+runtime/      C runtime (early) and socket helpers
+scripts/      model download and export
+bench/        benchmark method and results
+docs/         architecture, journal, board setup
+```
 
-## Open questions
+## Models
 
-- Does tensor parallelism over gigabit Ethernet actually beat pipeline parallelism at batch 1? Where's the crossover as model size changes?
-- How much latency does a Linux socket round-trip add per sync? TinyLlama needs roughly 44 syncs per token (2 per layer × 22 layers), against a theoretical bandwidth floor of ~14 ms per token on 4 boards. Is per-sync latency small enough next to that floor for tensor parallelism to win?
-- Can UDP plus busy-polling get per-sync latency low enough to matter? Does pinning the network thread to its own core help further, or is that where FPGA-side networking becomes worth it?
-- What fraction of theoretical DDR bandwidth can the PL realistically pull through the AXI ports while the CPU is also using memory?
-- How much quality does int8 lose on these small models, and does int4 break them?
-- Once matvec is offloaded, how much does the CPU-side work (attention, softmax) start to matter?
+- stories15M and stories110M from [karpathy/llama2.c](https://github.com/karpathy/llama2.c). Weights are MIT ([karpathy/tinyllamas](https://huggingface.co/karpathy/tinyllamas)), trained on [TinyStories](https://huggingface.co/datasets/roneneldan/TinyStories) (CDLA-Sharing-1.0).
+- [TinyLlama-1.1B](https://github.com/jzhang38/TinyLlama), Apache-2.0.
 
-## Acknowledgments
+Weights are fetched by `scripts/download_models.sh` and never committed.
 
-- [karpathy/llama2.c](https://github.com/karpathy/llama2.c): the runtime starting point and the stories models.
-- [TinyLlama](https://github.com/jzhang38/TinyLlama): the 1.1B model.
-- AMD's Kria KV260 and K26 SOM documentation.
+## Credits
+
+- [karpathy/llama2.c](https://github.com/karpathy/llama2.c) for the runtime starting point and the stories models
+- [TinyLlama](https://github.com/jzhang38/TinyLlama) for the 1.1B model
+- AMD's Kria KV260 and K26 SOM documentation
