@@ -17,8 +17,8 @@
 //
 // How it is built
 // ---------------
-//   * x (int8) is loaded once into an on-chip block RAM. Every row of W reuses
-//     it, so it is worth keeping next to the multipliers.
+//   * x (int8) is loaded once into an on-chip block RAM (sdp_ram.sv). Every
+//     row of W reuses it, so it is worth keeping next to the multipliers.
 //   * W (int8) streams in row-major, LANES elements per clock ("one beat"),
 //     over a valid/ready handshake. Each weight is used exactly once per
 //     matvec, so weights are never stored. They flow straight through.
@@ -164,6 +164,13 @@ module matvec_int8 #(
     // Index of the last beat. The config holds a count (1..MAX_COL_WORDS) and
     // needs ADDR_W+1 bits; count-1 is an index (0..MAX_COL_WORDS-1) and fits
     // in ADDR_W bits, so the top bit is dropped on purpose.
+    //
+    // A consequence: the top bit of cfg_row_beats and cfg_group_beats never
+    // reaches any logic, and Vivado reports it as a port with no load
+    // (Synth 8-7129). That is expected. The top bit is set only for the value
+    // MAX_COL_WORDS itself, and MAX_COL_WORDS - 1 has the same low bits as
+    // 0 - 1 (all ones). So a count of MAX_COL_WORDS works, and a count of 0,
+    // which is not allowed, would behave like MAX_COL_WORDS.
     logic [ADDR_W-1:0] row_last_beat;
     logic [ADDR_W-1:0] group_last_beat;
     assign row_last_beat   = ADDR_W'(cfg_row_beats   - BEATS_W'(1));
@@ -239,27 +246,33 @@ module matvec_int8 #(
     // =========================================================================
     // S1: x RAM read, with the weight beat registered beside it
     // =========================================================================
-    // "Simple dual port" RAM: one write port, one read port. A block RAM read
-    // is SYNCHRONOUS: you present the address on one clock edge and the data
-    // comes out after it. That built-in register is stage S1 for x. The weight
-    // beat gets a plain register in the same stage so the two stay aligned.
+    // x lives in a block RAM (sdp_ram.sv). A block RAM read is SYNCHRONOUS:
+    // the address goes in on one clock edge and the data comes out after it.
+    // That built-in register is stage S1 for x. The weight beat gets a plain
+    // register in the same stage so the two stay aligned.
     //
     // The read runs every clock, valid beat or not. An unneeded read costs
     // nothing and it keeps the read path free of enable logic.
-    (* ram_style = "block" *)
-    logic [WORD_W-1:0] x_mem [MAX_COL_WORDS];
+    //
+    // keep_hierarchy tells Vivado not to optimize across this module's
+    // boundary. Without it, a DSP multiplier absorbed the RAM's read register
+    // as an extra input register, and the RAM could no longer be built from
+    // block RAM (measured in Vivado 2025.2; see sdp_ram.sv).
+    logic [WORD_W-1:0] s1_x_word;   // x word for the beat in S1
+    logic [WORD_W-1:0] s1_w_word;   // weight beat in S1
 
-    logic [WORD_W-1:0] s1_x_word;
-    logic [WORD_W-1:0] s1_w_word;
-
-    always_ff @(posedge clk) begin : x_ram_write
-        if (x_wr_en)
-            x_mem[x_wr_addr] <= x_wr_data;
-    end
-
-    always_ff @(posedge clk) begin : x_ram_read
-        s1_x_word <= x_mem[beat_in_row];
-    end
+    (* keep_hierarchy = "yes" *)
+    sdp_ram #(
+        .WORD_W(WORD_W),
+        .DEPTH (MAX_COL_WORDS)
+    ) u_x_ram (
+        .clk    (clk),
+        .wr_en  (x_wr_en),
+        .wr_addr(x_wr_addr),
+        .wr_data(x_wr_data),
+        .rd_addr(beat_in_row),
+        .rd_data(s1_x_word)
+    );
 
     always_ff @(posedge clk) begin : weight_beat_register
         s1_w_word <= w_data;
@@ -280,6 +293,17 @@ module matvec_int8 #(
         // bits into a signed variable is what makes -1 mean -1 and not 255.
         logic signed [ELEM_W-1:0]    s2_w_elem;
         logic signed [ELEM_W-1:0]    s2_x_elem;
+
+        // use_dsp is a hint to Vivado: build the multiply that drives this
+        // signal in a DSP48E2. Without it, Vivado 2025.2 builds an 8x8
+        // multiply out of LUTs and carry chains, because so small a multiply
+        // uses only a corner of the DSP's 27x18 multiplier. We have DSPs to
+        // spare and want the hardened, pre-pipelined one.
+        //   * This is still inference. No DSP primitive is instantiated, and
+        //     simulators ignore the attribute.
+        //   * It is on this ONE signal on purpose. On the whole module it
+        //     would pull the adder tree and accumulator into DSPs as well.
+        (* use_dsp = "yes" *)
         logic signed [PRODUCT_W-1:0] s3_mult;
 
         // S2: operand registers (DSP A and B registers).
@@ -527,6 +551,20 @@ module matvec_int8 #(
         @(posedge clk) disable iff (!rst_n)
         (w_fire && s0_last_in_row) |-> s0_last_in_group
     ) else $error("cfg_group_beats does not divide cfg_row_beats");
+
+    // x must not be written during a run. A run lasts from the first weight
+    // beat until the last result is taken, which is exactly when any of these
+    // is true: a beat is being accepted, the counters are partway through a
+    // job, a beat is still in the pipeline, or a result is still owed.
+    logic run_in_progress;
+    assign run_in_progress = w_fire ||
+                             (beat_in_row != '0) || (beat_in_group != '0) || (row != '0) ||
+                             (valid_q != '0) || s9_result_valid || (outstanding != '0);
+
+    a_no_x_write_during_run: assert property (
+        @(posedge clk) disable iff (!rst_n)
+        !(x_wr_en && run_in_progress)
+    ) else $error("x was written while a matvec was running");
 `endif
 
 endmodule
