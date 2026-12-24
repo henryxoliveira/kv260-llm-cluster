@@ -7,10 +7,18 @@ shape. It does not write a quantized file yet.
 Plan:
   1. Read the llama2.c .bin (7-int header, then fp32 tensors).
   2. Quantize each weight matrix to int8 with per-group scales
-     (same idea as llama2.c's export.py "version 2").
-  3. Re-tile each matrix to match the FPGA engine's access pattern (row-major,
-     LANES-wide beats; see hw/rtl/matvec_int8.sv) so DMA can stream it with
-     long contiguous bursts.
+     (same idea as llama2.c's export.py "version 2"). The group size GS starts
+     at 64 and is halved until it divides dim, so stories15M (dim 288) uses
+     GS = 32 and stories110M (dim 768) uses GS = 64.
+  3. Lay each matrix out the way the FPGA engine reads it (see
+     hw/rtl/matvec_int8.sv): row-major, LANES = 16 int8 per beat, element k of
+     a beat in bits [8k+7:8k], so DMA can stream it with long contiguous
+     bursts. GS must be a multiple of LANES; the engine is told the row and
+     group lengths in beats (n / LANES and GS / LANES).
+
+What the engine gives back: one int32 per group, per row. It applies NO
+scales. The per-group float scales written by step 2 stay on the ARM, which
+multiplies each int32 group sum by them in the same order as runq.c.
 
 Usage: scripts/export_quantized.py models/stories15M.bin
 """

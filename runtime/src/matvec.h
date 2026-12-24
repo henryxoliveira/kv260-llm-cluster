@@ -2,9 +2,18 @@
 //
 // These serve two purposes:
 //   1. A working CPU fallback, so the runtime can run before the FPGA engine exists.
-//   2. A *golden reference* for the RTL: matvec_int8_ref() uses exactly the same
-//      math as hw/rtl/matvec_int8.sv (int8 × int8, int32 accumulate, row-major W).
-//      Later, FPGA results get compared against it bit-for-bit.
+//   2. A CPU reference for the engine's integer arithmetic: matvec_int8_ref()
+//      does the same int8 × int8 products and int32 sums as
+//      hw/rtl/matvec_int8.sv, over row-major W.
+//
+//      The shapes differ, though. The engine emits one int32 per GROUP of GS
+//      elements (what llama2.c's runq.c needs before it applies the float
+//      scales); this function emits one int32 per ROW. So:
+//        - with one group per row (cfg_group_beats == cfg_row_beats), the
+//          engine's output equals matvec_int8_ref() exactly;
+//        - otherwise y[r] here equals the sum of row r's group outputs.
+//      The bit-exact golden model for the RTL is hw/tb/gen_vectors.py (NumPy),
+//      not this function. A grouped C reference does not exist yet.
 #ifndef KVLLM_MATVEC_H
 #define KVLLM_MATVEC_H
 
@@ -14,7 +23,8 @@
 void matvec_f32(float *y, const float *W, const float *x, int rows, int cols);
 
 // y[rows] = W[rows][cols] · x[cols] with int8 inputs and int32 accumulation.
-// Matches the hardware engine's arithmetic exactly (no scaling / dequant here).
+// Same integer arithmetic as the hardware engine, but one sum per row where the
+// engine gives one per group (see above). No scaling / dequant here.
 void matvec_int8_ref(int32_t *y, const int8_t *W, const int8_t *x, int rows, int cols);
 
 // Symmetric per-tensor quantization helpers (a starting point; per-group
