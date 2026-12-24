@@ -143,7 +143,15 @@ module tb_matvec_int8;
         fork
             wait (results_seen == ROWS);
             begin
-                repeat (10_000) @(posedge clk);
+                // A plain `for` with its own loop variable, not `repeat (N)`.
+                // Inside fork..join_any, `repeat` fails on Verilator 5.020 with
+                // Error-LIFETIME: `repeat` needs a hidden counter, and inside a
+                // fork that counter would have to outlive the enclosing block.
+                // Declaring the counter here gives it an explicit lifetime.
+                // (Careful: a comment line must not START with the tool's name,
+                // or the tool tries to parse the comment as a directive.)
+                for (int timeout_cycle = 0; timeout_cycle < 10_000; timeout_cycle++)
+                    @(posedge clk);
                 $fatal(1, "TIMEOUT: only %0d of %0d results seen", results_seen, ROWS);
             end
         join_any
