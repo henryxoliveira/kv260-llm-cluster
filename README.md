@@ -116,8 +116,8 @@ hw/rtl/       SystemVerilog: matvec_int8, sdp_ram
 hw/tb/        testbenches, NumPy golden model, Makefile
 hw/scripts/   Vivado TCL
 runtime/      C runtime (early) and socket helpers
-scripts/      model download and export
-bench/        benchmark method and results
+scripts/      model download; int8 export (planned, stub only)
+bench/        benchmark method; results table (empty until board runs)
 docs/         architecture, journal, board setup
 ```
 
